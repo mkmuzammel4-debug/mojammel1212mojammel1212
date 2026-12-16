@@ -1,0 +1,167 @@
+name: Build MYS TOUR APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+    paths-ignore:
+      - '**.md'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      LOGO_URL: https://iili.io/ouyql9e.png
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Locate project files
+        run: |
+          echo "== Repo root =="; ls -la
+          if [ ! -f capacitor.config.json ]; then
+            ZIP=$(ls *.zip 2>/dev/null | head -1)
+            if [ -n "$ZIP" ]; then echo "Found $ZIP in repo - extracting"; mkdir -p _unz && unzip -q -o "$ZIP" -d _unz; fi
+            CFG=$(find . -maxdepth 4 -name capacitor.config.json -not -path '*/node_modules/*' -not -path './.git/*' | head -1)
+            if [ -z "$CFG" ]; then echo "ERROR: capacitor.config.json not found anywhere in repo. Upload ALL project files (index.html, scripts/, native/, android/, package.json, capacitor.config.json ...)"; exit 1; fi
+            DIR=$(dirname "$CFG"); echo "Project is inside: $DIR -> copying to repo root"
+            cp -a "$DIR"/. .
+            rm -rf _unz
+          fi
+          if [ ! -f version.txt ]; then echo "1.9.28" > version.txt; echo "version.txt was missing - created with 1.9.28"; fi
+          for f in index.html package.json scripts/build.js native/MainActivity.java android/app/google-services.json; do
+            [ -f "$f" ] || { echo "ERROR: missing $f in repo - please upload it"; exit 1; }
+          done
+          echo "All required files found"
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Prepare Android SDK (preinstalled on runner)
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          SDKM=$(ls -d $ANDROID_HOME/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1)
+          if [ -n "$SDKM" ]; then yes | "$SDKM" --licenses >/dev/null 2>&1 || true; fi
+          echo "sdk.dir=$ANDROID_HOME" > "$RUNNER_TEMP/local.properties"
+
+      - name: Read version
+        run: |
+          VER=$(tr -d '[:space:]' < version.txt)
+          IFS='.' read -r MA MI PA <<< "$VER"
+          echo "APP_VERSION=$VER" >> $GITHUB_ENV
+          echo "VERSION_CODE=$((MA*10000 + MI*100 + PA))" >> $GITHUB_ENV
+          echo "Version: $VER"
+
+      - name: Restore keystore
+        env:
+          S_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          S_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          S_ALIAS: ${{ secrets.KEY_ALIAS }}
+          S_KPASS: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          KS="$RUNNER_TEMP/release.jks"
+          if [ -n "$S_B64" ] && [ -n "$S_PASS" ] && [ -n "$S_ALIAS" ] && [ -n "$S_KPASS" ]; then
+            echo "$S_B64" | tr -d '[:space:]' | base64 -d > "$KS"
+            P="$S_PASS"; A="$S_ALIAS"; KP="$S_KPASS"
+            echo "Using keystore from GitHub Secrets"
+          else
+            echo "::warning::GitHub Secrets not set - using a TEMPORARY key. This APK will work, but a later build signed with a different key cannot update over it. Add the 4 secrets for a permanent key."
+            P="tmp$(openssl rand -hex 8)"; A="mystour"; KP="$P"
+            keytool -genkeypair -v -keystore "$KS" -storetype PKCS12 -alias "$A" -keyalg RSA -keysize 2048 -validity 36500 \
+              -storepass "$P" -keypass "$P" -dname "CN=MYS TOUR, OU=App, O=MYS TOUR, L=Dhaka, C=BD"
+          fi
+          echo "::add-mask::$P"
+          echo "::add-mask::$KP"
+          {
+            echo "KEYSTORE_FILE=$KS"
+            echo "KEYSTORE_PASSWORD=$P"
+            echo "KEY_ALIAS=$A"
+            echo "KEY_PASSWORD=$KP"
+          } >> "$GITHUB_ENV"
+
+      - name: Get signing certificate SHA-256
+        run: |
+          SHA=$(keytool -list -v -keystore "$RUNNER_TEMP/release.jks" -alias "$KEY_ALIAS" -storepass "$KEYSTORE_PASSWORD" | grep "SHA256:" | head -1 | sed 's/.*SHA256: *//' | tr -d ':' | tr 'A-Z' 'a-z')
+          if [ -z "$SHA" ]; then echo "Could not read certificate SHA-256 (check KEY_ALIAS / KEYSTORE_PASSWORD)"; exit 1; fi
+          echo "CERT_SHA256=$SHA" >> $GITHUB_ENV
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Build web app
+        run: node scripts/build.js
+
+      - name: Create Android project
+        run: |
+          cp android/app/google-services.json "$RUNNER_TEMP/google-services.json"
+          rm -rf android
+          npx cap add android
+          cp "$RUNNER_TEMP/google-services.json" android/app/google-services.json
+
+      - name: Add native code
+        run: |
+          PKG_DIR=android/app/src/main/java/com/mystour
+          mkdir -p "$PKG_DIR" android/app/src/main/res/xml android/app/src/main/res/drawable
+          cp native/MainActivity.java native/ApkInstaller.java native/ApkFileProvider.java "$PKG_DIR/"
+          sed -i "s/__CERT_SHA256__/$CERT_SHA256/g" "$PKG_DIR/MainActivity.java"
+          cp native/apk_paths.xml android/app/src/main/res/xml/apk_paths.xml
+          cp native/transparent_splash_icon.xml android/app/src/main/res/drawable/transparent_splash_icon.xml
+          cat native/proguard-extra.pro >> android/app/proguard-rules.pro
+
+      - name: Make app icon from logo
+        run: |
+          sudo apt-get update -y >/dev/null && sudo apt-get install -y imagemagick >/dev/null
+          if [ -f app_logo.png ]; then cp app_logo.png "$RUNNER_TEMP/logo_src"
+          elif [ -f app_logo.jpg ]; then cp app_logo.jpg "$RUNNER_TEMP/logo_src"
+          else curl -fsSL -A "Mozilla/5.0" "$LOGO_URL" -o "$RUNNER_TEMP/logo_src"; fi
+          RES=android/app/src/main/res
+          # remove Capacitor default adaptive icons so our PNG logo is used
+          rm -rf $RES/mipmap-anydpi-v26 $RES/drawable-v24/ic_launcher_foreground.xml $RES/drawable/ic_launcher_background.xml
+          for s in "mdpi 48" "hdpi 72" "xhdpi 96" "xxhdpi 144" "xxxhdpi 192"; do
+            set -- $s
+            mkdir -p $RES/mipmap-$1
+            convert "$RUNNER_TEMP/logo_src[0]" -background none -resize ${2}x${2} -gravity center -extent ${2}x${2} PNG32:$RES/mipmap-$1/ic_launcher.png
+            cp $RES/mipmap-$1/ic_launcher.png $RES/mipmap-$1/ic_launcher_round.png
+            cp $RES/mipmap-$1/ic_launcher.png $RES/mipmap-$1/ic_launcher_foreground.png
+          done
+          echo "Icon created"
+
+      - name: Patch Android project
+        run: |
+          python3 scripts/patch_firebase.py
+          python3 scripts/patch_gradle.py
+          python3 scripts/patch_manifest.py
+          python3 scripts/patch_splash.py
+
+      - name: Sync Capacitor
+        run: npx cap sync android
+
+      - name: Build release APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          cp "$RUNNER_TEMP/local.properties" local.properties
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Rename APK
+        run: |
+          mkdir -p out
+          cp android/app/build/outputs/apk/release/*.apk "out/MYS-TOUR-v${APP_VERSION}.apk"
+          ls -la out
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MYS-TOUR-APK-v${{ env.APP_VERSION }}
+          path: out/*.apk
+          if-no-files-found: error
